@@ -26,6 +26,10 @@ import { encodeQr, encodePairUri, pairPayloadFromEndpoint } from '@dsh-link/prot
 import { createApprovalBridge, createSubscriptionHub, type Deps } from './adapters/live.js'
 import { createHandlers, type RouteContext } from './gateway/router.js'
 import { startGateway, type Gateway } from './gateway/server.js'
+import { LinkDispatcher } from './im/dispatcher.js'
+import { WeChatIlinkBot } from './im/wechat-ilink.js'
+import { WeChatAgentBridge } from './im/agent-bridge.js'
+import { renderWeChatSetupPage } from './im/wechat-page.js'
 
 export const name = 'dsh-link'
 
@@ -346,25 +350,69 @@ export async function apply(ctx: DshContext, rawConfig: unknown): Promise<void> 
     state: gwState,
   }
 
-  // ── 本机 HTTP 面（给浏览器里的锁屏层用）─────────────────────────────────
+  // ── 微信 iLink 机器人 + 可插拔跨插件链接分发器 ────────────────────────────
+  const agentBridge = new WeChatAgentBridge(ctx, LINK_DIR)
+  void agentBridge.init()
+
+  const dispatcher = new LinkDispatcher({
+    dedupWindowMs: cfg.wechat.dedupWindowMs,
+    onResetSession: (uid) => agentBridge.resetSession(uid),
+    ...(cfg.wechat.fallbackToAgent ? { fallbackHandler: (msg) => agentBridge.handleFallback(msg) } : {}),
+  })
+
+  const wechatBot = new WeChatIlinkBot({
+    stateDir: LINK_DIR,
+    apiBaseUrl: cfg.wechat.apiBaseUrl,
+    enabled: cfg.wechat.enabled,
+    allowedUserIds: cfg.wechat.allowedUserIds,
+    ...(ctx.logger ? { logger: ctx.logger } : {}),
+    onMessage: async (msg) => {
+      await dispatcher.dispatch(msg)
+    },
+  })
+  dispatcher.setProactiveSender((uid, token, text) => wechatBot.sendMessage(uid, token, text))
+  void wechatBot.init()
+
+  // ── 本机 HTTP 面（给浏览器里的锁屏层与微信扫码管理用）──────────────────────
+  // 必须先于跨插件广播注册，确保任何外部事件/服务声明异常都绝不阻断 /dsh-link/* 路由
   const webServer = ctx.get<WebServerService>('webServer', false)
   if (webServer !== undefined) {
     const off = webServer.register({
       kind: 'prefix',
       path: '/dsh-link',
-      handler: makeHttpHandler(lock, () => gateway, devices, cfg, hostId, relay, recomputeEndpoints, gwState, gwControl),
+      handler: makeHttpHandler(lock, () => gateway, devices, cfg, hostId, relay, recomputeEndpoints, gwState, gwControl, wechatBot, dispatcher),
     })
     ctx.effect(() => () => off(), 'dsh-link: http routes')
   }
 
+  // 暴露给其他 DSH 插件（如 dsh-video-kb）：三路兜底（globalThis Symbol + Cordis service + event）
+  // 避免未声明 provide 时 Cordis 严格代理抛异常中断插件初始化
+  const routerSym = Symbol.for('dsh-link:router')
+  ;(globalThis as Record<PropertyKey, unknown>)[routerSym] = dispatcher
+  try {
+    ;(ctx as unknown as { provide?: (name: string) => void }).provide?.('dshLinkRouter')
+    ctx.set('dshLinkRouter', dispatcher)
+  } catch (err) {
+    ctx.logger?.debug?.('[dsh-link] ctx.set(dshLinkRouter) 跳过，已通过事件与全局符号暴露：%s', String(err))
+  }
+  try {
+    ctx.emit('dsh-link:router-ready', dispatcher)
+  } catch (err) {
+    ctx.logger?.warn?.('[dsh-link] 广播 dsh-link:router-ready 失败：%s', String(err))
+  }
+
   ctx.effect(
     () => () => {
+      if ((globalThis as Record<PropertyKey, unknown>)[routerSym] === dispatcher) {
+        delete (globalThis as Record<PropertyKey, unknown>)[routerSym]
+      }
+      wechatBot.dispose()
       subscriptions.dispose()
       approvals.dispose()
       void lock.dispose()
       void gateway?.close()
     },
-    'dsh-link: gateway + lock',
+    'dsh-link: gateway + lock + wechat',
   )
 
   ctx.logger?.info(
@@ -409,6 +457,8 @@ function makeHttpHandler(
     stop: () => Promise<void>
     state: { gatewayError?: string }
   },
+  wechatBot?: WeChatIlinkBot,
+  dispatcher?: LinkDispatcher,
 ) {
   return async (rawReq: unknown, rawRes: unknown): Promise<void> => {
     const req = rawReq as IncomingMessage
@@ -745,6 +795,74 @@ function makeHttpHandler(
         const deviceId = String(body['deviceId'] ?? '')
         const approved = body['approved'] === true
         json(200, lock.settleRemote(deviceId, approved))
+        return
+      }
+
+      // ── 微信 iLink 机器人管理与扫码接口 ─────────────────────────────────
+      if (url.pathname === '/dsh-link/wechat' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(renderWeChatSetupPage())
+        return
+      }
+
+      if (url.pathname === '/dsh-link/wechat/status' && req.method === 'GET') {
+        json(200, {
+          ok: true,
+          status: wechatBot?.getStatus() ?? null,
+          handlers: dispatcher?.listHandlers() ?? [],
+          logs: dispatcher?.recentLogs() ?? [],
+        })
+        return
+      }
+
+      if (url.pathname === '/dsh-link/wechat/qr' && req.method === 'POST') {
+        if (!wechatBot) {
+          json(503, { error: 'wechat bot not initialized' })
+          return
+        }
+        const session = await wechatBot.requestQrCode()
+        const qr = encodeQr(session.qrcodeUrl)
+        const pad = 4
+        const rects: string[] = []
+        for (let y = 0; y < qr.size; y++) {
+          const row = qr.modules[y]
+          for (let x = 0; x < qr.size; x++) {
+            const on = Array.isArray(row) ? row[x] : qr.modules[y * qr.size + x]
+            if (on) rects.push(`<rect x="${x + pad}" y="${y + pad}" width="1" height="1"/>`)
+          }
+        }
+        const total = qr.size + pad * 2
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><g fill="#111">${rects.join('')}</g></svg>`
+        json(200, { ok: true, qrcode: session.qrcode, qrcodeUrl: session.qrcodeUrl, qr, svg })
+        return
+      }
+
+      if (url.pathname === '/dsh-link/wechat/qr/status' && req.method === 'GET') {
+        if (!wechatBot) {
+          json(503, { error: 'wechat bot not initialized' })
+          return
+        }
+        const code = url.searchParams.get('qrcode') ?? undefined
+        const result = await wechatBot.pollQrStatus(code)
+        json(200, { ok: true, ...result })
+        return
+      }
+
+      if (url.pathname === '/dsh-link/wechat/logout' && req.method === 'POST') {
+        await wechatBot?.logout()
+        json(200, { ok: true, status: wechatBot?.getStatus() ?? null })
+        return
+      }
+
+      if (url.pathname === '/dsh-link/wechat/config' && req.method === 'PATCH') {
+        const body = await readJson(req)
+        const status = wechatBot?.updateOptions({
+          ...(typeof body['enabled'] === 'boolean' ? { enabled: body['enabled'] } : {}),
+          ...(Array.isArray(body['allowedUserIds'])
+            ? { allowedUserIds: body['allowedUserIds'].map(String) }
+            : {}),
+        })
+        json(200, { ok: true, status: status ?? null })
         return
       }
 

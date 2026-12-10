@@ -92,6 +92,13 @@ export interface LinkConfig {
     /** 允许的 registry 前缀白名单；空数组表示只允许 package.json 里已声明的 */
     readonly allowedRegistries: readonly string[]
   }
+  readonly wechat: {
+    readonly enabled: boolean
+    readonly apiBaseUrl: string
+    readonly allowedUserIds: readonly string[]
+    readonly dedupWindowMs: number
+    readonly fallbackToAgent: boolean
+  }
 }
 
 export const DEFAULT_CONFIG: LinkConfig = {
@@ -157,6 +164,13 @@ export const DEFAULT_CONFIG: LinkConfig = {
     allowRemoteInstall: false,
     allowedRegistries: [],
   },
+  wechat: {
+    enabled: true,
+    apiBaseUrl: 'https://ilinkai.weixin.qq.com',
+    allowedUserIds: [],
+    dedupWindowMs: 300_000,
+    fallbackToAgent: true,
+  },
 }
 
 class ConfigError extends Error {
@@ -219,6 +233,7 @@ export function normalizeConfig(raw: unknown): LinkConfig {
   const qu = record(root['queue'], 'queue')
   const rp = record(root['repo'], 'repo')
   const gh = record(rp['github'], 'repo.github')
+  const wx = record(root['wechat'], 'wechat')
 
   const bindRaw = gw['bind']
   let bind: BindMode = DEFAULT_CONFIG.gateway.bind
@@ -328,6 +343,13 @@ export function normalizeConfig(raw: unknown): LinkConfig {
         base.plugins.allowRemoteInstall,
       ),
       allowedRegistries,
+    },
+    wechat: {
+      enabled: asBool(wx['enabled'], 'wechat.enabled', base.wechat.enabled),
+      apiBaseUrl: asString(wx['apiBaseUrl'], 'wechat.apiBaseUrl', base.wechat.apiBaseUrl),
+      allowedUserIds: asStringArray(wx['allowedUserIds'], 'wechat.allowedUserIds'),
+      dedupWindowMs: asInt(wx['dedupWindowMs'], 'wechat.dedupWindowMs', base.wechat.dedupWindowMs, 0, 3600_000),
+      fallbackToAgent: asBool(wx['fallbackToAgent'], 'wechat.fallbackToAgent', base.wechat.fallbackToAgent),
     },
   }
 }
