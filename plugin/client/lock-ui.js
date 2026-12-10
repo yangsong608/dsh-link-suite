@@ -608,7 +608,19 @@ window.__ModuleLoader__.load({
           }
           return fetch(BASE + path, Object.assign({ credentials: 'same-origin' }, opt))
             .then(function (r) {
-              return r.json().then(function (j) { return { status: r.status, body: j } })
+              return r.text().then(function (txt) {
+                if (!txt) {
+                  return {
+                    status: r.status,
+                    body: { error: r.ok ? '' : ('HTTP ' + r.status + '：服务接口未响应，请重启 DSH 后重试') }
+                  }
+                }
+                try {
+                  return { status: r.status, body: JSON.parse(txt) }
+                } catch (e) {
+                  return { status: r.status, body: { error: 'HTTP ' + r.status + '：' + txt.slice(0, 120) } }
+                }
+              })
             })
             .catch(function (err) { return { status: 0, body: { error: String(err) } } })
         }
@@ -628,7 +640,12 @@ window.__ModuleLoader__.load({
           approvePair: function (code) { return call('/pair/approve', { code }) },
           devices: function () { return call('/pair/devices') },
           revoke: function (deviceId) { return call('/pair/revoke', { deviceId }) },
-          renameDevice: function (deviceId, label) { return call('/pair/rename', { deviceId, label }) }
+          renameDevice: function (deviceId, label) { return call('/pair/rename', { deviceId, label }) },
+          wechatStatus: function () { return call('/wechat/status') },
+          wechatQr: function () { return call('/wechat/qr', {}) },
+          wechatQrStatus: function (qrcode) { return call('/wechat/qr/status?qrcode=' + encodeURIComponent(qrcode || '')) },
+          wechatLogout: function () { return call('/wechat/logout', {}) },
+          wechatConfig: function (body) { return call('/wechat/config', body, 'PATCH') }
         }
       }, [])
     }
@@ -684,7 +701,7 @@ window.__ModuleLoader__.load({
 
       return e('div', { className: '__dl_qrWrap' },
         e('canvas', { ref: ref, className: '__dl_qr' }),
-        e('div', { className: '__dl_codeHint' }, '手机 App → 添加电脑 → 扫码配对'))
+        e('div', { className: '__dl_codeHint' }, (props && props.hint) || '手机 App → 添加电脑 → 扫码配对'))
     }
 
     function LinkSettings() {
@@ -708,6 +725,14 @@ window.__ModuleLoader__.load({
       // 手机发起的待确认配对请求
       var pend = React.useState([])
       var pending = pend[0], setPending = pend[1]
+      // 微信 iLink 机器人扫码与状态
+      var wx = React.useState({
+        connected: false, enabled: true, polling: false, botId: '', ownerUserId: '',
+        allowedUserIds: [], draftAllowed: '', lastError: null,
+        handlers: [], qr: null, qrcode: '', qrMsg: '', msg: '', kind: '', loading: false
+      })
+      var wxState = wx[0], setWx = wx[1]
+      var wxPollRef = React.useRef(null)
 
       var loadStatus = React.useCallback(function () {
         api.status().then(function (out) {
@@ -755,15 +780,111 @@ window.__ModuleLoader__.load({
         })
       }, [api])
 
+      var loadWechat = React.useCallback(function () {
+        api.wechatStatus().then(function (out) {
+          if (out.status !== 200 || !out.body) return
+          var st = out.body.status || {}
+          var allowed = Array.isArray(st.allowedUserIds) ? st.allowedUserIds : []
+          setWx(function (w) {
+            return Object.assign({}, w, {
+              connected: Boolean(st.connected),
+              enabled: st.enabled !== false,
+              polling: Boolean(st.polling),
+              botId: st.botId || '',
+              ownerUserId: st.ownerUserId || '',
+              allowedUserIds: allowed,
+              draftAllowed: w.draftAllowed === '' ? allowed.join(', ') : w.draftAllowed,
+              lastError: st.lastError || null,
+              handlers: Array.isArray(out.body.handlers) ? out.body.handlers : []
+            })
+          })
+        })
+      }, [api])
+
+      function stopWxPoll() {
+        if (wxPollRef.current) {
+          clearInterval(wxPollRef.current)
+          wxPollRef.current = null
+        }
+      }
+
+      function startWechatQr() {
+        stopWxPoll()
+        setWx(function (w) { return Object.assign({}, w, { loading: true, qr: null, qrcode: '', qrMsg: '正在向微信申请登录二维码...', msg: '', kind: '' }) })
+        api.wechatQr().then(function (out) {
+          if (out.status !== 200 || !out.body || !out.body.qrcode) {
+            setWx(function (w) {
+              return Object.assign({}, w, {
+                loading: false,
+                qrMsg: '',
+                msg: (out.body && out.body.error) || '生成微信二维码失败',
+                kind: 'err'
+              })
+            })
+            return
+          }
+          var code = out.body.qrcode
+          setWx(function (w) {
+            return Object.assign({}, w, {
+              loading: false,
+              qr: out.body.qr || null,
+              qrcode: code,
+              qrMsg: '请使用微信扫一扫上方二维码并在手机上确认登录'
+            })
+          })
+          wxPollRef.current = setInterval(function () {
+            api.wechatQrStatus(code).then(function (sr) {
+              if (sr.status !== 200 || !sr.body) return
+              if (sr.body.status === 'scaned') {
+                setWx(function (w) { return Object.assign({}, w, { qrMsg: '已扫码，请在微信上点击「确认登录」...' }) })
+              } else if (sr.body.status === 'confirmed' || sr.body.connected) {
+                stopWxPoll()
+                setWx(function (w) { return Object.assign({}, w, { qr: null, qrcode: '', qrMsg: '', msg: '微信机器人绑定成功！', kind: 'ok' }) })
+                loadWechat()
+              } else if (sr.body.status === 'expired') {
+                stopWxPoll()
+                setWx(function (w) { return Object.assign({}, w, { qr: null, qrcode: '', qrMsg: '二维码已过期，请重新生成' }) })
+              }
+            })
+          }, 2000)
+        })
+      }
+
+      function logoutWechat() {
+        stopWxPoll()
+        api.wechatLogout().then(function (out) {
+          if (out.status === 200) {
+            setWx(function (w) { return Object.assign({}, w, { qr: null, qrcode: '', qrMsg: '', msg: '已退出微信机器人登录', kind: 'ok' }) })
+            loadWechat()
+          } else {
+            setWx(function (w) { return Object.assign({}, w, { msg: (out.body && out.body.error) || '退出失败', kind: 'err' }) })
+          }
+        })
+      }
+
+      function saveWechatAllowed() {
+        var ids = wxState.draftAllowed.split(/[,，\s]+/).map(function (s) { return s.trim() }).filter(Boolean)
+        api.wechatConfig({ allowedUserIds: ids }).then(function (out) {
+          if (out.status === 200) {
+            setWx(function (w) { return Object.assign({}, w, { msg: '白名单已保存', kind: 'ok' }) })
+            loadWechat()
+          } else {
+            setWx(function (w) { return Object.assign({}, w, { msg: (out.body && out.body.error) || '保存失败', kind: 'err' }) })
+          }
+        })
+      }
+
       React.useEffect(function () {
         loadStatus()
         loadDevices()
         loadRelay()
         loadGateway()
         loadPending()
+        loadWechat()
+        return function () { stopWxPoll() }
         // 只在挂载时读一次：设置面板的信息不需要实时刷新，
         // 每秒轮询会让它在后台一直发请求。
-      }, [loadStatus, loadDevices, loadRelay, loadPending])
+      }, [loadStatus, loadDevices, loadRelay, loadGateway, loadPending, loadWechat])
 
       // 待确认配对单独轮询：它有时效（2 分钟），且用户点开面板
       // 往往正是因为"手机上正在配"。5 秒一次，面板关掉就停。
@@ -975,6 +1096,65 @@ window.__ModuleLoader__.load({
             e('span', { className: gwState.running ? '__dl_ok' : '__dl_warn' },
               gwState.running ? '运行中' : '未运行' + (gwState.error ? '：' + gwState.error : '')),
             e('span', { className: gwState.kind === 'err' ? '__dl_warn' : '__dl_ok' }, gwState.msg)
+          )
+        ),
+
+        // ── 微信机器人（扫码绑定 & 跨插件分发） ──
+        e('div', { className: '__dl_group' },
+          e('div', { className: '__dl_title' }, '微信机器人（扫码绑定）'),
+          e('div', { className: '__dl_hint' },
+            '扫码绑定微信官方 iLink 机器人后：直接发抖音/B站链接自动整理入库；单独发图片仅存盘，发 /kb [要求] 触发解析。'),
+          e('div', { className: '__dl_item' },
+            e('div', { className: '__dl_meta' },
+              e('span', { className: '__dl_name' },
+                wxState.connected ? '✅ 已连接微信机器人' : '⚪ 未绑定微信'),
+              e('span', { className: '__dl_hint' },
+                wxState.connected
+                  ? ('Bot: ' + (wxState.botId || '-') + ' · 轮询: ' + (wxState.polling ? '运行中' : '已暂停') + (wxState.ownerUserId ? (' · 扫码者: ' + wxState.ownerUserId) : ''))
+                  : (wxState.lastError ? ('错误：' + wxState.lastError) : '点击右侧按钮生成微信扫码二维码'))
+            ),
+            e('div', { className: '__dl_btns' },
+              e('button', {
+                type: 'button',
+                className: '__dl_btn __dl_btnPri',
+                disabled: wxState.loading,
+                onClick: startWechatQr
+              }, wxState.loading ? '生成中...' : (wxState.connected ? '重新扫码' : '微信扫码绑定')),
+              wxState.connected
+                ? e('button', { type: 'button', className: '__dl_btn __dl_btnDanger', onClick: logoutWechat }, '退出绑定')
+                : null,
+              e('button', {
+                type: 'button',
+                className: '__dl_btn',
+                onClick: function () {
+                  if (typeof window !== 'undefined') window.open(BASE + '/wechat', '_blank')
+                }
+              }, '独立页')
+            )
+          ),
+          wxState.qr
+            ? e(QrCanvas, { qr: wxState.qr, size: 200, hint: wxState.qrMsg || '请使用微信扫一扫登录' })
+            : (wxState.qrMsg ? e('div', { className: '__dl_hint' }, wxState.qrMsg) : null),
+          wxState.handlers.length > 0
+            ? e('div', { className: '__dl_hint' },
+                '已接入分发插件：' + wxState.handlers.map(function (h) { return h.name }).join('、'))
+            : null,
+          e('div', { className: '__dl_row' },
+            e('input', {
+              className: '__dl_input',
+              type: 'text',
+              style: { flex: 1 },
+              placeholder: '允许的用户微信 ID（留空则默认仅限扫码本人，多个用逗号分隔）',
+              value: wxState.draftAllowed,
+              onChange: function (ev) {
+                var val = ev.target.value
+                setWx(function (w) { return Object.assign({}, w, { draftAllowed: val }) })
+              }
+            }),
+            e('button', { type: 'button', className: '__dl_btn', onClick: saveWechatAllowed }, '保存白名单'),
+            wxState.msg
+              ? e('span', { className: wxState.kind === 'err' ? '__dl_warn' : '__dl_ok' }, wxState.msg)
+              : null
           )
         ),
 
